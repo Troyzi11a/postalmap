@@ -1,0 +1,143 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Williamson County — Distance to Postal Boxes (Interactive)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
+  <style> html,body,#map{height:100%;margin:0;padding:0} #controls{position:absolute;top:10px;left:10px;z-index:1000;background:white;padding:10px;border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,0.3);} </style>
+</head>
+<body>
+<div id="controls">
+  <strong>Williamson County — Postal access</strong><br/>
+  This map finds postal locations (post offices, post boxes, private mailbox shops) inside Williamson County, TX using OpenStreetMap/Overpass and computes distance to Census block groups/tracts using Census/TIGERweb. <br/><br/>
+  Click the map to see the distance (meters) from that point to nearest postal location.<br/>
+  <button id="recalc">Recalculate distances</button>
+  <div id="status"></div>
+</div>
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+<script>
+const status = (s) => { document.getElementById('status').innerText = s; };
+const map = L.map('map').setView([30.65,-97.7], 10);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '© OpenStreetMap contributors'
+}).addTo(map);
+
+let postalLayer = L.layerGroup().addTo(map);
+let blockGroupLayer = L.layerGroup().addTo(map);
+
+async function getCountyBBox() {
+  status('Locating Williamson County bbox via Nominatim...');
+  const r = await fetch('https://nominatim.openstreetmap.org/search.php?q=Williamson+County+Texas&format=jsonv2');
+  const j = await r.json();
+  if(!j || !j.length) throw new Error('Nominatim failed to find Williamson County');
+  const place = j[0];
+  const bbox = place.boundingbox.map(Number);
+  return {bbox, center:[Number(place.lat),Number(place.lon)]};
+}
+
+function overpassBBoxString(bbox){ return `${bbox[0]},${bbox[2]},${bbox[1]},${bbox[3]}`; }
+
+async function fetchPostalLocations(bbox){
+  status('Querying Overpass for postal locations...');
+  const bb = overpassBBoxString(bbox);
+  const q = `
+[out:json][timeout:60];
+(
+  node["amenity"="post_office"](${bb});
+  node["amenity"="post_box"](${bb});
+  node["name"~"UPS|The UPS Store|PostalAnnex|Pak Mail|Mail Drop|Mailbox",i](${bb});
+  way["amenity"="post_office"](${bb});
+  way["amenity"="post_box"](${bb});
+  relation["amenity"="post_office"](${bb});
+);
+out center;`;
+  const url = 'https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q);
+  const resp = await fetch(url);
+  const data = await resp.json();
+  let pts = [];
+  for(const el of data.elements){
+    let lat = el.lat, lon = el.lon;
+    if(!lat && el.center){ lat = el.center.lat; lon = el.center.lon; }
+    if(lat && lon){ pts.push({lat, lon, tags: el.tags || {}}); }
+  }
+  status(`Found ${pts.length} postal-related locations.`);
+  return pts;
+}
+
+async function fetchBlockGroupsGeoJSON() {
+  status('Fetching block groups and ACS population...');
+  const tg_url = 'https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Tracts_Blocks/MapServer/15/query?where=STATE=48+AND+COUNTY=491&outFields=GEOID&outSR=4326&f=geojson';
+  const resp = await fetch(tg_url);
+  const geo = await resp.json();
+  const acs_url = 'https://api.census.gov/data/2021/acs/acs5?get=B01003_001E,NAME&for=block%20group:*&in=state:48%20county:491';
+  const r2 = await fetch(acs_url);
+  const popArr = await r2.json();
+  const popMap = {};
+  for(let i=1;i<popArr.length;i++){
+    const row = popArr[i];
+    const pop = Number(row[0]);
+    const state = row[2], county = row[3], tract = row[4], bg = row[5];
+    const geoid = state + county + tract + bg;
+    popMap[geoid] = pop;
+  }
+  for(const f of geo.features){
+    const geoid = f.properties.GEOID;
+    f.properties.population = popMap[geoid] || 0;
+    f.properties.centroid = turf.centroid(f).geometry.coordinates;
+  }
+  return geo;
+}
+
+function plotPostalPoints(pts){
+  postalLayer.clearLayers();
+  pts.forEach(p => {
+    postalLayer.addLayer(L.circleMarker([p.lat,p.lon], {radius:6}).bindPopup(`<b>${p.tags.name || 'Postal location'}</b>`));
+  });
+}
+
+function plotBlockGroups(geo, postalPts){
+  blockGroupLayer.clearLayers();
+  const postalFC = turf.featureCollection(postalPts.map(p=>turf.point([p.lon,p.lat], p.tags)));
+  const values = [];
+  geo.features.forEach(f => {
+    let minDist = postalPts.length ? Math.min(...postalPts.map(p => turf.distance(turf.point(f.properties.centroid), turf.point([p.lon,p.lat]), {units:'meters'}))) : null;
+    f.properties.dist_m = minDist;
+    values.push(minDist || 0);
+  });
+  const max = Math.max(...values);
+  function getColor(d){ if(d === null) return '#999'; const p = d/(max||1); return `rgb(${Math.round(255*p)},${Math.round(200*(1-p))},0)`; }
+  geo.features.forEach(f => {
+    blockGroupLayer.addLayer(L.geoJSON(f, {style:{color:'#666', weight:0.5, fillColor:getColor(f.properties.dist_m), fillOpacity:0.6}})
+      .bindPopup(`Pop: ${f.properties.population}<br/>Dist: ${f.properties.dist_m ? f.properties.dist_m.toFixed(0)+' m' : 'N/A'}`));
+  });
+}
+
+async function buildMap(){
+  try{
+    const {bbox, center} = await getCountyBBox();
+    map.setView(center, 11);
+    const postal = await fetchPostalLocations(bbox);
+    plotPostalPoints(postal);
+    const bg = await fetchBlockGroupsGeoJSON();
+    plotBlockGroups(bg, postal);
+    map.on('click', e => {
+      if(!postal.length) return;
+      let min = Infinity, nearest = null;
+      postal.forEach(p => {
+        const d = turf.distance(turf.point([e.latlng.lng,e.latlng.lat]), turf.point([p.lon,p.lat]), {units:'meters'});
+        if(d < min){ min = d; nearest = p; }
+      });
+      L.popup().setLatLng(e.latlng).setContent(`Nearest: ${nearest.tags.name || 'Postal location'}<br/>${Math.round(min)} m`).openOn(map);
+    });
+  } catch(err){ status('Error: '+err.message); }
+}
+
+document.getElementById('recalc').addEventListener('click', buildMap);
+buildMap();
+</script>
+</body>
+</html>
